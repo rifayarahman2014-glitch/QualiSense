@@ -37,6 +37,18 @@ for folder_name in ["uploads", "processed", "reports", "sample_data"]:
     Path(folder_name).mkdir(parents=True, exist_ok=True)
 
 
+def _format_int_metric(val: Optional[float]) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    return f"{int(round(float(val))):,}"
+
+
+def _format_pct_metric(val: Optional[float]) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    return f"{float(val):.2f}%"
+
+
 def build_edited_original_excel(edited_df: pd.DataFrame, sheet_name: str) -> bytes:
     """Export the edited original worksheet as an Excel file without modifying the uploaded file."""
     output = BytesIO()
@@ -119,8 +131,8 @@ def build_markdown_report(
     """Build a draft QC observation report in Markdown format for human review."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     k = bundle.kpis
-    rej_str = f"{k['rejection_rate_pct']:.2f}%" if k.get("rejection_rate_pct") is not None else "N/A"
-    acc_str = f"{k['acceptance_rate_pct']:.2f}%" if k.get("acceptance_rate_pct") is not None else "N/A"
+    rej_str = _format_pct_metric(k.get("rejection_rate_pct"))
+    acc_str = _format_pct_metric(k.get("acceptance_rate_pct"))
 
     lines = [
         "# Draft Quality Control Observation Report",
@@ -131,12 +143,12 @@ def build_markdown_report(
         "",
         "## 1. Overall Quality Summary (Filtered View)",
         f"- **Records Analysed:** {k.get('record_count', 0)}",
-        f"- **Produced Quantity:** {k.get('quantity_produced') if k.get('quantity_produced') is not None else 'N/A'}",
-        f"- **Inspected Quantity:** {k.get('quantity_inspected') if k.get('quantity_inspected') is not None else 'N/A'}",
-        f"- **Accepted Quantity:** {k.get('quantity_accepted') if k.get('quantity_accepted') is not None else 'N/A'}",
-        f"- **Defective Quantity:** {k.get('quantity_defective') if k.get('quantity_defective') is not None else 'N/A'}",
-        f"- **Observed Rejection Rate (%):** {rej_str}",
-        f"- **Observed Acceptance Rate (%):** {acc_str}",
+        f"- **Produced Quantity:** {_format_int_metric(k.get('quantity_produced'))}",
+        f"- **Inspected Quantity:** {_format_int_metric(k.get('quantity_inspected'))}",
+        f"- **Accepted Quantity:** {_format_int_metric(k.get('quantity_accepted'))}",
+        f"- **Defective Quantity:** {_format_int_metric(k.get('quantity_defective'))}",
+        f"- **Sample Rejection Rate (% of Inspected):** {rej_str}",
+        f"- **Sample Acceptance Rate (% of Inspected):** {acc_str}",
         "",
         "## 2. Prioritised Areas for QC Investigation",
     ]
@@ -423,17 +435,20 @@ bundle = build_analysis_and_recommendations(filtered_df, extra_column_analysis=e
 kpis = bundle.kpis
 
 st.header("5. Quality Performance & Pattern Analysis")
-m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Records", kpis["record_count"])
-m2.metric("Produced Qty", f"{int(kpis['quantity_produced']):,}" if kpis["quantity_produced"] is not None else "N/A")
-m3.metric("Defective Qty", f"{int(kpis['quantity_defective']):,}" if kpis["quantity_defective"] is not None else "N/A")
-m4.metric(
-    "Rejection Rate (%)",
-    f"{kpis['rejection_rate_pct']:.2f}%" if kpis["rejection_rate_pct"] is not None else "N/A",
-)
+m1, m2, m3, m4, m5, m6 = st.columns(6)
+m1.metric("Records", kpis.get("record_count", 0))
+m2.metric("Produced Qty", _format_int_metric(kpis.get("quantity_produced")))
+m3.metric("Inspected Qty", _format_int_metric(kpis.get("quantity_inspected")))
+m4.metric("Defective Qty", _format_int_metric(kpis.get("quantity_defective")))
 m5.metric(
-    "Acceptance Rate (%)",
-    f"{kpis['acceptance_rate_pct']:.2f}%" if kpis["acceptance_rate_pct"] is not None else "N/A",
+    "Sample Rejection Rate (%)",
+    _format_pct_metric(kpis.get("rejection_rate_pct")),
+    help="Calculated as Defective Qty / Inspected Qty when Inspected Qty > 0.",
+)
+m6.metric(
+    "Sample Acceptance Rate (%)",
+    _format_pct_metric(kpis.get("acceptance_rate_pct")),
+    help="Calculated as Accepted Qty (or Inspected - Defective) / Inspected Qty when Inspected Qty > 0.",
 )
 
 tab_m, tab_s, tab_p, tab_d, tab_t, tab_extra = st.tabs(
