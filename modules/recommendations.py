@@ -1,246 +1,317 @@
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+import numpy as np
 import pandas as pd
-
-from modules.quality_analysis import compute_overall_kpis, summarize_by_group, summarize_defect_frequency
 
 
 @dataclass
-class InvestigationItem:
-    rank: int
-    priority: str  # "High", "Medium", "Low"
-    area: str
-    observation: str
-    suggested_qc_action: str
-    evidence: str
-    sample_size: str
-    source_refs: str = ""
-    caveat: str = ""
+class PrioritizedItem:
+  rank: int
+  priority: str
+  area: str
+  observation: str
+  evidence: str
+  sample_size: str
+  source_refs: str
+  suggested_qc_action: str
+  caveat: str
 
 
 @dataclass
 class AnalysisBundle:
-    kpis: Dict[str, Any]
-    by_machine: pd.DataFrame
-    by_supplier: pd.DataFrame
-    by_product: pd.DataFrame
-    by_batch: pd.DataFrame
-    by_date: pd.DataFrame
-    defect_summary: pd.DataFrame
-    prioritized_items: List[InvestigationItem] = field(default_factory=list)
+  kpis: Dict[str, Any] = field(default_factory=dict)
+  by_machine: pd.DataFrame = field(default_factory=pd.DataFrame)
+  by_supplier: pd.DataFrame = field(default_factory=pd.DataFrame)
+  by_product: pd.DataFrame = field(default_factory=pd.DataFrame)
+  by_batch: pd.DataFrame = field(default_factory=pd.DataFrame)
+  by_date: pd.DataFrame = field(default_factory=pd.DataFrame)
+  defect_summary: pd.DataFrame = field(default_factory=pd.DataFrame)
+  prioritized_items: List[PrioritizedItem] = field(default_factory=list)
 
 
-def _format_source_refs(df: pd.DataFrame, max_items: int = 8) -> str:
-    refs: List[str] = []
-    if "_source_sheet" in df.columns and "_source_row" in df.columns:
-        for _, r in df.head(max_items).iterrows():
-            refs.append(f"{r['_source_sheet']}!R{r['_source_row']}")
-    elif "_source_row" in df.columns:
-        for r_val in df["_source_row"].dropna().head(max_items):
-            refs.append(f"Row {int(r_val)}")
-    return ", ".join(refs)
+def _safe_num_series(df: pd.DataFrame, col: str) -> pd.Series:
+  if col in df.columns:
+    return pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+  return pd.Series(0.0, index=df.index, dtype="float64")
+
+
+def compute_rates_from_inspected(
+    inspected: float,
+    defective: float,
+    accepted: Optional[float] = None,
+) -> Tuple[Optional[float], Optional[float]]:
+  """Calculate rejection_rate_pct and acceptance_rate_pct using inspected quantity as denominator."""
+  if inspected is None or pd.isna(inspected) or float(inspected) <= 0.0:
+    return None, None
+
+  insp_val = float(inspected)
+  def_val = float(defective) if defective is not None and not pd.isna(defective) else 0.0
+  rej_pct = (def_val / insp_val) * 100.0
+
+  if accepted is not None and not pd.isna(accepted):
+    acc_pct = (float(accepted) / insp_val) * 100.0
+  else:
+    acc_pct = ((insp_val - def_val) / insp_val) * 100.0
+
+  return round(rej_pct, 2), round(acc_pct, 2)
+
+
+def compute_overall_kpis(df: pd.DataFrame) -> Dict[str, Any]:
+  """Compute summary KPIs for the filtered QC dataset using quantity_inspected for rates."""
+  record_count = int(len(df))
+  has_produced = "quantity_produced" in df.columns
+  has_inspected = "quantity_inspected" in df.columns
+  has_accepted = "quantity_accepted" in df.columns
+  has_defective = "quantity_defective" in df.columns
+
+  produced_sum = float(_safe_num_series(df, "quantity_produced").sum()) if has_produced else None
+  inspected_sum = float(_safe_num_series(df, "quantity_inspected").sum()) if has_inspected else None
+  defective_sum = float(_safe_num_series(df, "quantity_defective").sum()) if has_defective else None
+
+  if has_accepted:
+    accepted_sum = float(_safe_num_series(df, "quantity_accepted").sum())
+  elif inspected_sum is not None and defective_sum is not None:
+    accepted_sum = max(inspected_sum - defective_sum, 0.0)
+  else:
+    accepted_sum = None
+
+  rej_rate, acc_rate = compute_rates_from_inspected(
+      inspected=inspected_sum if inspected_sum is not None else 0.0,
+      defective=defective_sum if defective_sum is not None else 0.0,
+      accepted=accepted_sum,
+  )
+
+  return {
+      "record_count": record_count,
+      "quantity_produced": produced_sum,
+      "quantity_inspected": inspected_sum,
+      "quantity_accepted": accepted_sum,
+      "quantity_defective": defective_sum,
+      "rejection_rate_pct": rej_rate,
+      "acceptance_rate_pct": acc_rate,
+  }
+
+
+def build_group_summary(df: pd.DataFrame, group_col: str) -> pd.DataFrame:
+  """Aggregate quantities and compute rejection/acceptance rates against quantity_inspected."""
+  if group_col not in df.columns or df.empty:
+    return pd.DataFrame()
+
+  work = df.copy()
+  work[group_col] = work[group_col].fillna("(Missing)").astype(str).str.strip()
+  work.loc[work[group_col] == "", group_col] = "(Missing)"
+
+  has_produced = "quantity_produced" in df.columns
+  has_inspected = "quantity_inspected" in df.columns
+  has_accepted = "quantity_accepted" in df.columns
+  has_defective = "quantity_defective" in df.columns
+
+  work["_produced"] = _safe_num_series(work, "quantity_produced")
+  work["_inspected"] = _safe_num_series(work, "quantity_inspected")
+  work["_accepted"] = _safe_num_series(work, "quantity_accepted")
+  work["_defective"] = _safe_num_series(work, "quantity_defective")
+
+  agg_kwargs = {
+      "records": (group_col, "size"),
+  }
+  if has_produced:
+    agg_kwargs["quantity_produced"] = ("_produced", "sum")
+  if has_inspected:
+    agg_kwargs["quantity_inspected"] = ("_inspected", "sum")
+  if has_accepted:
+    agg_kwargs["quantity_accepted"] = ("_accepted", "sum")
+  if has_defective:
+    agg_kwargs["quantity_defective"] = ("_defective", "sum")
+
+  summary = work.groupby(group_col, dropna=False, as_index=False).agg(**agg_kwargs)
+
+  if has_inspected and has_defective:
+    insp = summary["quantity_inspected"]
+    defn = summary["quantity_defective"]
+    if has_accepted:
+      acc = summary["quantity_accepted"]
+    else:
+      acc = (insp - defn).clip(lower=0.0)
+      summary["quantity_accepted"] = acc
+
+    summary["rejection_rate_pct"] = np.where(
+        insp > 0.0,
+        np.round((defn / insp) * 100.0, 2),
+        np.nan,
+    )
+    summary["acceptance_rate_pct"] = np.where(
+        insp > 0.0,
+        np.round((acc / insp) * 100.0, 2),
+        np.nan,
+    )
+    summary = summary.sort_values(
+        by=["rejection_rate_pct", "quantity_defective", "records"],
+        ascending=[False, False, False],
+        na_position="last",
+    ).reset_index(drop=True)
+  else:
+    summary["rejection_rate_pct"] = np.nan
+    summary["acceptance_rate_pct"] = np.nan
+    summary = summary.sort_values(by="records", ascending=False).reset_index(drop=True)
+
+  return summary
+
+
+def build_defect_summary(df: pd.DataFrame) -> pd.DataFrame:
+  """Summarize occurrences, defective/inspected quantities, and inspected-based rejection rate by defect."""
+  if df.empty:
+    return pd.DataFrame()
+
+  group_col = None
+  if "defect_type" in df.columns:
+    group_col = "defect_type"
+  elif "defect_category" in df.columns:
+    group_col = "defect_category"
+
+  if group_col is None:
+    return pd.DataFrame()
+
+  work = df.copy()
+  work[group_col] = work[group_col].fillna("(Unspecified)").astype(str).str.strip()
+  work.loc[work[group_col] == "", group_col] = "(Unspecified)"
+  work["_inspected"] = _safe_num_series(work, "quantity_inspected")
+  work["_defective"] = _safe_num_series(work, "quantity_defective")
+
+  has_inspected = "quantity_inspected" in df.columns
+  has_defective = "quantity_defective" in df.columns
+
+  agg_kwargs = {
+      "occurrence_records": (group_col, "size"),
+  }
+  if has_inspected:
+    agg_kwargs["quantity_inspected"] = ("_inspected", "sum")
+  if has_defective:
+    agg_kwargs["quantity_defective"] = ("_defective", "sum")
+
+  summary = work.groupby(group_col, dropna=False, as_index=False).agg(**agg_kwargs)
+
+  if has_inspected and has_defective:
+    insp = summary["quantity_inspected"]
+    defn = summary["quantity_defective"]
+    summary["rejection_rate_pct"] = np.where(
+        insp > 0.0,
+        np.round((defn / insp) * 100.0, 2),
+        np.nan,
+    )
+    summary = summary.sort_values(
+        by=["quantity_defective", "occurrence_records"],
+        ascending=[False, False],
+    ).reset_index(drop=True)
+  else:
+    summary = summary.sort_values(by="occurrence_records", ascending=False).reset_index(drop=True)
+
+  return summary
+
+
+def _collect_source_refs(df: pd.DataFrame, max_refs: int = 8) -> str:
+  for col in ["batch_id", "_source_row"]:
+    if col in df.columns:
+      vals = [
+          str(v).strip()
+          for v in df[col].dropna().unique()
+          if str(v).strip() != ""
+      ]
+      if vals:
+        shown = vals[:max_refs]
+        suffix = f" (+{len(vals) - max_refs} more)" if len(vals) > max_refs else ""
+        return ", ".join(shown) + suffix
+  return ""
+
+
+def _build_prioritized_items(
+    df: pd.DataFrame,
+    by_machine: pd.DataFrame,
+    by_supplier: pd.DataFrame,
+    by_product: pd.DataFrame,
+) -> List[PrioritizedItem]:
+  """Generate statistical observation items for human QC review using inspected-quantity rates."""
+  items: List[PrioritizedItem] = []
+
+  candidates: List[Tuple[str, str, pd.DataFrame, str]] = [
+      ("Machine / Equipment", "machine_id", by_machine, "machine_id"),
+      ("Supplier / Vendor", "supplier", by_supplier, "supplier"),
+      ("Product / Model", "product", by_product, "product"),
+  ]
+
+  for area_label, col_name, tbl, idx_col in candidates:
+    if tbl.empty or "rejection_rate_pct" not in tbl.columns or col_name not in df.columns:
+      continue
+
+    valid = tbl.dropna(subset=["rejection_rate_pct"])
+    if valid.empty:
+      continue
+
+    top_row = valid.iloc[0]
+    rate = float(top_row["rejection_rate_pct"])
+    if rate <= 0.0:
+      continue
+
+    entity_val = str(top_row[idx_col])
+    sub_df = df[df[col_name].fillna("(Missing)").astype(str).str.strip() == entity_val]
+    insp_qty = int(round(float(top_row["quantity_inspected"]))) if "quantity_inspected" in top_row else 0
+    def_qty = int(round(float(top_row["quantity_defective"]))) if "quantity_defective" in top_row else 0
+    rec_cnt = int(top_row["records"]) if "records" in top_row else len(sub_df)
+
+    priority = "High" if rate >= 5.0 else ("Medium" if rate >= 2.0 else "Low")
+    items.append(
+        PrioritizedItem(
+            rank=0,
+            priority=priority,
+            area=f"{area_label}: {entity_val}",
+            observation=(
+                f"Observed sample rejection rate of {rate:.2f}% ({def_qty:,} rejected out of "
+                f"{insp_qty:,} inspected units) for {entity_val}."
+            ),
+            evidence=f"Sample rejection rate = {rate:.2f}% against inspected quantity ({def_qty:,}/{insp_qty:,}).",
+            sample_size=f"{rec_cnt} record(s); {insp_qty:,} inspected units",
+            source_refs=_collect_source_refs(sub_df),
+            suggested_qc_action=(
+                f"Review inspection records, sampling plan, and recent runs for {entity_val} "
+                "with a qualified QC engineer prior to lot disposition or CAPA evaluation."
+            ),
+            caveat=(
+                "Statistical observation based on inspected sample data only; not an automated "
+                "pass/fail disposition or root-cause determination."
+            ),
+        )
+    )
+
+  priority_order = {"High": 0, "Medium": 1, "Low": 2}
+  items.sort(key=lambda x: (priority_order.get(x.priority, 9), x.area))
+  for idx, item in enumerate(items, start=1):
+    item.rank = idx
+
+  return items
 
 
 def build_analysis_and_recommendations(
     df: pd.DataFrame,
-    extra_column_analysis: Optional[Dict[str, Dict[str, Any]]] = None,
+    extra_column_analysis: Optional[Dict[str, dict]] = None,
 ) -> AnalysisBundle:
-    """
-    Compute grouped quality summaries, rule-based pattern flags, and a prioritized list
-    of areas for QC investigation with evidence, sample sizes, and caveats.
-    """
-    kpis = compute_overall_kpis(df)
-    by_machine = summarize_by_group(df, "machine_id")
-    by_supplier = summarize_by_group(df, "supplier")
-    by_product = summarize_by_group(df, "product")
-    by_batch = summarize_by_group(df, "batch_id")
-    by_date = summarize_by_group(df, "date")
-    defect_summary = summarize_defect_frequency(df)
+  """Build complete QC KPIs, group tables, defect summary, and prioritised review items."""
+  _ = extra_column_analysis  # Reserved for future optional profiling hooks
 
-    items: List[InvestigationItem] = []
-    overall_rej = kpis.get("rejection_rate_pct")
+  kpis = compute_overall_kpis(df)
+  by_machine = build_group_summary(df, "machine_id")
+  by_supplier = build_group_summary(df, "supplier")
+  by_product = build_group_summary(df, "product")
+  by_batch = build_group_summary(df, "batch_id")
+  by_date = build_group_summary(df, "date")
+  defect_summary = build_defect_summary(df)
+  prioritized_items = _build_prioritized_items(df, by_machine, by_supplier, by_product)
 
-    # 1. High-rejection groups across key dimensions (machine_id, supplier, product, batch_id)
-    group_configs = [
-        ("machine_id", "Machine / Equipment", by_machine),
-        ("supplier", "Supplier / Vendor", by_supplier),
-        ("product", "Product / Model", by_product),
-        ("batch_id", "Batch / Lot", by_batch),
-    ]
-
-    for col_name, label, grp_df in group_configs:
-        if grp_df.empty or "rejection_rate_pct" not in grp_df.columns:
-            continue
-        valid_rates = grp_df.dropna(subset=["rejection_rate_pct"])
-        if valid_rates.empty:
-            continue
-
-        top_row = valid_rates.iloc[0]
-        top_val = str(top_row[col_name])
-        top_rate = float(top_row["rejection_rate_pct"])
-        top_recs = int(top_row["records"])
-        top_prod = top_row.get("quantity_produced")
-        top_def = top_row.get("quantity_defective")
-        caveat = str(top_row.get("data_caveat") or "")
-
-        # Flag if top group has elevated rejection rate (either >= 5% or >= 1.5x overall rejection rate)
-        elevated = top_rate >= 5.0 or (
-            overall_rej is not None and overall_rej > 0 and top_rate >= 1.5 * overall_rej
-        )
-
-        if elevated and len(valid_rates) >= 1:
-            sub_df = df[df[col_name].astype(str) == top_val] if col_name in df.columns else pd.DataFrame()
-            src_refs = _format_source_refs(sub_df)
-            sample_desc = f"{top_recs} record(s)"
-            if top_prod is not None and pd.notna(top_prod):
-                sample_desc += f", {int(float(top_prod)):,} produced units"
-
-            def_str = f"{int(float(top_def)):,}" if (top_def is not None and pd.notna(top_def)) else "N/A"
-            prod_str = f"{int(float(top_prod)):,}" if (top_prod is not None and pd.notna(top_prod)) else "N/A"
-            overall_str = f"{overall_rej:.2f}%" if overall_rej is not None else "N/A"
-
-            priority = "High" if (top_rate >= 8.0 or (overall_rej is not None and top_rate >= 2.0 * overall_rej)) else "Medium"
-
-            items.append(
-                InvestigationItem(
-                    rank=0,
-                    priority=priority,
-                    area=f"{label}: {top_val}",
-                    observation=(
-                        f"{label} '{top_val}' shows the highest observed rejection rate ({top_rate:.2f}%) "
-                        f"in this dataset (overall observed rate: {overall_str})."
-                    ),
-                    suggested_qc_action=(
-                        f"Review recent records, batches, defect breakdown, and operating/inspection conditions for "
-                        f"{label.lower()} '{top_val}' before drawing root-cause conclusions."
-                    ),
-                    evidence=f"Defective qty: {def_str} out of {prod_str} produced ({top_rate:.2f}%).",
-                    sample_size=sample_desc,
-                    source_refs=src_refs,
-                    caveat=caveat or "Observed correlation in uploaded data; verify product mix, batch size, and inspection records.",
-                )
-            )
-
-    # 2. Repeated / dominant defect types or categories
-    if not defect_summary.empty:
-        def_col = "defect_type" if "defect_type" in defect_summary.columns else "defect_category"
-        top_def_row = defect_summary.iloc[0]
-        def_name = str(top_def_row[def_col])
-        def_occ = int(top_def_row["occurrence_records"])
-        def_share = float(top_def_row["record_share_pct"])
-        def_qty = top_def_row.get("total_defective_qty")
-
-        if def_occ >= 2 or def_share >= 40.0:
-            sub_def = df[df[def_col].astype(str) == def_name] if def_col in df.columns else pd.DataFrame()
-            qty_part = f", {int(float(def_qty)):,} total defective units" if (def_qty is not None and pd.notna(def_qty)) else ""
-            items.append(
-                InvestigationItem(
-                    rank=0,
-                    priority="High" if def_share >= 50.0 else "Medium",
-                    area=f"Defect Pattern: {def_name}",
-                    observation=f"'{def_name}' accounts for {def_share:.1f}% of defect records ({def_occ} occurrence(s){qty_part}).",
-                    suggested_qc_action=(
-                        f"Inspect records associated with '{def_name}' across machines, batches, and suppliers to check "
-                        f"for recurring inspection criteria or process trends."
-                    ),
-                    evidence=f"{def_occ} of {len(df)} records ({def_share:.1f}%){qty_part}.",
-                    sample_size=f"{def_occ} matching record(s) out of {len(df)} total rows",
-                    source_refs=_format_source_refs(sub_def),
-                    caveat="Counts reflect logged records; confirm whether defect definitions are consistent across sheets/suppliers.",
-                )
-            )
-
-    # 3. Trend / change over time when multiple dates have rejection rates
-    if not by_date.empty and "rejection_rate_pct" in by_date.columns:
-        dated = by_date[by_date["date"] != "(Missing)"].dropna(subset=["rejection_rate_pct"]).sort_values("date")
-        if len(dated) >= 2:
-            first_row = dated.iloc[0]
-            last_row = dated.iloc[-1]
-            diff_pts = float(last_row["rejection_rate_pct"]) - float(first_row["rejection_rate_pct"])
-            if abs(diff_pts) >= 2.0:
-                direction = "increased" if diff_pts > 0 else "decreased"
-                items.append(
-                    InvestigationItem(
-                        rank=0,
-                        priority="Medium" if diff_pts > 0 else "Low",
-                        area=f"Date Trend ({first_row['date']} to {last_row['date']})",
-                        observation=(
-                            f"Observed rejection rate {direction} by {abs(diff_pts):.2f} percentage points "
-                            f"from {first_row['date']} ({float(first_row['rejection_rate_pct']):.2f}%) to "
-                            f"{last_row['date']} ({float(last_row['rejection_rate_pct']):.2f}%)."
-                        ),
-                        suggested_qc_action=(
-                            "Check whether batch mix, inspection timing, supplier lots, or process parameters changed between these dates."
-                        ),
-                        evidence=f"{first_row['date']}: {float(first_row['rejection_rate_pct']):.2f}% -> {last_row['date']}: {float(last_row['rejection_rate_pct']):.2f}%.",
-                        sample_size=f"{len(dated)} dated group(s) across {len(df)} record(s)",
-                        source_refs=_format_source_refs(df),
-                        caveat="Compare only if daily volumes and reporting completeness are comparable.",
-                    )
-                )
-
-    # 4. Observations from extra / unmapped columns (outliers or elevated category rejection rates)
-    if extra_column_analysis:
-        for raw_col, info in extra_column_analysis.items():
-            dtype = info.get("data_type")
-            if dtype == "numeric" and info.get("iqr_outlier_count", 0) > 0:
-                out_rows = info.get("iqr_outlier_rows", [])
-                items.append(
-                    InvestigationItem(
-                        rank=0,
-                        priority="Low",
-                        area=f"Unmapped Numeric Column: {raw_col}",
-                        observation=(
-                            f"Non-standard column '{raw_col}' has {info['iqr_outlier_count']} IQR outlier value(s) "
-                            f"(range: {info['min']} to {info['max']}, mean: {info['mean']})."
-                        ),
-                        suggested_qc_action=(
-                            f"Verify whether outlier readings in '{raw_col}' correspond to high-defect rows or measurement/unit differences."
-                        ),
-                        evidence=f"Mean={info['mean']}, Min={info['min']}, Max={info['max']}, Outliers={info['iqr_outlier_count']}.",
-                        sample_size=f"{info.get('numeric_count', info['non_null_count'])} numeric value(s)",
-                        source_refs=", ".join(f"Row {r}" for r in out_rows[:8]),
-                        caveat="Unmapped column analyzed statistically without assuming domain meaning.",
-                    )
-                )
-            elif dtype == "categorical" and "mean_rejection_rate_pct_by_value" in info:
-                rates = {k: v for k, v in info["mean_rejection_rate_pct_by_value"].items() if v is not None}
-                if rates:
-                    top_cat, top_cat_rate = max(rates.items(), key=lambda kv: kv[1])
-                    if overall_rej is not None and top_cat_rate >= max(5.0, 1.5 * overall_rej):
-                        dist_cnt = info.get("top_distribution", {}).get(top_cat, {}).get("count", 0)
-                        items.append(
-                            InvestigationItem(
-                                rank=0,
-                                priority="Low",
-                                area=f"Unmapped Category: {raw_col} = {top_cat}",
-                                observation=(
-                                    f"In unmapped column '{raw_col}', value '{top_cat}' is associated with an average "
-                                    f"rejection rate of {top_cat_rate:.2f}%."
-                                ),
-                                suggested_qc_action=(
-                                    f"Check records where '{raw_col}' equals '{top_cat}' to see if this attribute warrants standard tracking."
-                                ),
-                                evidence=f"Mean rejection rate for '{top_cat}': {top_cat_rate:.2f}% (overall: {overall_rej:.2f}%).",
-                                sample_size=f"{dist_cnt} record(s) with '{top_cat}'",
-                                source_refs="",
-                                caveat="Unmapped column; confirm data consistency before taking action.",
-                            )
-                        )
-
-    # Sort items: High -> Medium -> Low
-    priority_order = {"High": 0, "Medium": 1, "Low": 2}
-    items.sort(key=lambda x: priority_order.get(x.priority, 9))
-    for idx, item in enumerate(items, start=1):
-        item.rank = idx
-
-    return AnalysisBundle(
-        kpis=kpis,
-        by_machine=by_machine,
-        by_supplier=by_supplier,
-        by_product=by_product,
-        by_batch=by_batch,
-        by_date=by_date,
-        defect_summary=defect_summary,
-        prioritized_items=items,
-    )
+  return AnalysisBundle(
+      kpis=kpis,
+      by_machine=by_machine,
+      by_supplier=by_supplier,
+      by_product=by_product,
+      by_batch=by_batch,
+      by_date=by_date,
+      defect_summary=defect_summary,
+      prioritized_items=prioritized_items,
+  )
